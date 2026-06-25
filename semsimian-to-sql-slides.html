@@ -1,0 +1,443 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Semsimian → SQL (ducksim)</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5/dist/reveal.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5/dist/theme/white.css" id="theme" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5/plugin/highlight/monokai.css" />
+  <style>
+    :root { --r-main-font-size: 30px; }
+    .reveal h1 { font-size: 1.7em; } .reveal h2 { font-size: 1.25em; color:#1a5276; }
+    .reveal section { text-align: left; }
+    .reveal section.center { text-align: center; }
+    .reveal pre { width: 100%; box-shadow: none; font-size: 0.62em; }
+    .reveal pre code { max-height: 520px; padding: 0.8em; border-radius: 6px; }
+    .reveal table { font-size: 0.8em; }
+    .reveal .mermaid { background: transparent; text-align: center; }
+    .reveal .mermaid svg { max-height: 540px; }
+    .small { font-size: 0.78em; color: #555; }
+    .tag { background:#1a5276; color:#fff; padding:1px 8px; border-radius:10px; font-size:0.6em; vertical-align:middle;}
+    .ok { color: #1e8449; font-weight: bold; }
+    .muted { color:#777; }
+    .cmp { display:flex; gap:1.0em; align-items:flex-start; }
+    .cmp > div { flex:1; min-width:0; }
+    .rust, .sql { padding:0.4em 0.7em; border-radius:5px; }
+    .rust { background:#fdf2e9; border-left:4px solid #ca6f1e; }
+    .sql  { background:#eafaf1; border-left:4px solid #1e8449; }
+    .rust b, .sql b { font-size:0.82em; text-transform:uppercase; letter-spacing:0.04em; }
+    .reveal .cmp pre { font-size:0.52em; margin:0.3em 0 0; }
+    .arrow { text-align:center; font-size:0.92em; background:#f4f6f7; border-radius:6px; padding:0.4em; }
+    table.mtx { border-collapse:collapse; font-size:0.74em; }
+    table.mtx td, table.mtx th { border:1px solid #ccc; padding:3px 9px; text-align:center; }
+    table.mtx th { background:#eaf2f8; }
+    .hl { background:#fef9e7; outline:2px solid #b7950b; font-weight:bold; }
+    .flow { display:flex; align-items:center; justify-content:center; gap:0.5em; flex-wrap:wrap; }
+    .chip { background:#eaf2f8; border:1px solid #1a5276; border-radius:5px; padding:4px 9px; font-size:0.66em; white-space:nowrap; }
+    .box { background:#e9f7ef; border:1px solid #1e8449; border-radius:6px; padding:6px 11px; font-size:0.68em; text-align:center; }
+    .box.gold { background:#fef9e7; border-color:#b7950b; font-weight:bold; }
+    .to { font-size:1.3em; color:#1a5276; }
+  </style>
+</head>
+<body>
+<div class="reveal"><div class="slides">
+
+<section class="center">
+  <h1>Semsimian → SQL</h1>
+  <h3>Computing ontology semantic similarity in DuckDB</h3>
+  <p class="small">The <code>ducksim</code> engine — a relational reimplementation of <code>semsimian-server</code></p>
+</section>
+
+<section>
+  <h2>Why move off the Rust server?</h2>
+  <ul>
+    <li><b>semsimian-server</b> loads the phenotype ontology into in-memory maps — <b>~9.6&nbsp;GB resident</b> on the api VM.</li>
+    <li>That footprint is the recurring <b>memory cliff</b> that wedged the box (twice) → site-wide 502s.</li>
+    <li>It exists for two reasons: <b>Rust speed</b> and <b>cross-worker memory sharing</b> (one holder, workers query over HTTP).</li>
+  </ul>
+  <p class="small">Read-only DuckDB dissolves both: a vectorized engine, and the data on disk shared via the OS page cache.</p>
+</section>
+
+<section>
+  <h2>The key insight</h2>
+  <p>semsimian is, underneath, a <b>hand-rolled join-aggregate engine</b>. Its data structures <i>are</i> relational:</p>
+  <table>
+    <tr><th>semsimian (Rust)</th><th>is really…</th></tr>
+    <tr><td><code>ic_map</code> (term → IC)</td><td><code>GROUP BY</code> aggregation</td></tr>
+    <tr><td><code>closure_map</code> (term → ancestors)</td><td>an adjacency list (the <code>closure</code> table)</td></tr>
+    <tr><td>pairwise Resnik / Jaccard</td><td>a self-join on common ancestors + <code>MAX</code>/counts</td></tr>
+    <tr><td>termset best-match-average</td><td>join → <code>GROUP BY</code> → <code>AVG</code></td></tr>
+    <tr><td>association search</td><td>a big star-join + group-by + top-N</td></tr>
+  </table>
+  <p class="small">So "compute in DuckDB" = stop hand-rolling a query engine and use one built for exactly this. <b>Each row, in detail, next →</b></p>
+</section>
+
+<section>
+  <h2>Row 1 · <code>ic_map</code> → a GROUP BY</h2>
+  <div class="cmp">
+    <div class="rust">
+      <b>semsimian (Rust)</b>
+      <p class="small"><code>HashMap&lt;PredSet, HashMap&lt;Term, f64&gt;&gt;</code> — loop every triple, count each term as an <i>object</i>, then take <code>−log₂(freq/N)</code>.</p>
+      <pre><code class="language-rust" data-trim>
+*freq.entry(o).or_insert(0) += 1;       // count
+let n = freq.len();                     // # distinct objects
+ic = -(freq[t] as f64 / n as f64).log2();
+      </code></pre>
+    </div>
+    <div class="sql">
+      <b>ducksim (SQL)</b>
+      <p class="small">That build loop <i>is</i> a <code>GROUP BY</code> — one query, predicate-scoped by the view's <code>WHERE p IN (…)</code>.</p>
+      <pre><code class="language-sql" data-trim>
+SELECT o AS term,
+       -log2(count(*)::DOUBLE / N) AS ic
+FROM _clo GROUP BY o;
+      </code></pre>
+    </div>
+  </div>
+  <p class="arrow">closure rows with <code>o = HP:0001250</code> &nbsp;(×347)&nbsp; → &nbsp;<code>count(*) = 347</code>&nbsp; → &nbsp;<code>−log₂(347 / 417k) = <b>10.23 bits</b></code></p>
+  <p class="small muted">A term is counted only where it appears as an <i>object</i> (an ancestor); N = distinct objects — a <b>global</b> aggregate, so IC depends on the whole corpus.</p>
+</section>
+
+<section>
+  <h2>Row 2 · <code>closure_map</code> → an adjacency list</h2>
+  <div class="cmp">
+    <div style="flex:1.1">
+      <div class="rust">
+        <b>semsimian (Rust)</b>
+        <p class="small"><code>HashMap&lt;PredSet, HashMap&lt;Term, HashSet&lt;Term&gt;&gt;&gt;</code>. <code>expand_term_using_closure(t)</code> returns a term's ancestor <b>set</b> — the materialized reflexive <code>subClassOf</code> closure.</p>
+      </div>
+      <div class="sql" style="margin-top:0.5em">
+        <b>ducksim (SQL)</b>
+        <p class="small">A <code>HashSet</code> of ancestors <i>is</i> a GROUP of rows.</p>
+        <pre><code class="language-sql" data-trim>
+-- expand(t) = ancestors of t
+SELECT o FROM _clo WHERE s = t;
+        </code></pre>
+      </div>
+    </div>
+    <div>
+      <pre class="mermaid">
+flowchart BT
+  A["HP:0007359<br/>focal seizure"] --> B["HP:0001250<br/>seizure"]
+  B --> C["HP:0012638<br/>abn. NS physiology"]
+  C --> D["HP:0000118<br/>phenotypic abn."]
+  D --> E["HP:0000001<br/>(All)"]
+  classDef q fill:#fef9e7,stroke:#b7950b;
+  class A q;
+      </pre>
+    </div>
+  </div>
+  <p class="small">The path from a term to the root <b>is</b> its rows in <code>_clo</code>: <code>(7359,7359), (7359,1250), (7359,12638), (7359,118), (7359,1)</code> — reflexive, so a term is its own first ancestor.</p>
+</section>
+
+<section>
+  <h2>Row 3 · pairwise Resnik / Jaccard → a self-join</h2>
+  <div class="cmp">
+    <div class="rust">
+      <b>semsimian (Rust)</b>
+      <p class="small">Expand both ancestor sets and intersect. <code>Jaccard = |∩|/|∪|</code>; <code>Resnik = max IC</code> over <code>∩</code> (the <b>MICA</b>); <code>Phenodigm = √(R·J)</code>.</p>
+    </div>
+    <div class="sql">
+      <b>ducksim (SQL)</b>
+      <pre><code class="language-sql" data-trim>
+SELECT count(*)               AS inter,
+       max(ic.ic)             AS resnik,
+       arg_max(ic.term,ic.ic) AS mica
+FROM _clo a JOIN _clo b ON a.o = b.o  -- shared anc.
+JOIN _ic ic ON ic.term = a.o
+WHERE a.s = :A AND b.s = :B;
+      </code></pre>
+    </div>
+  </div>
+  <div class="cmp" style="margin-top:0.5em; align-items:center; gap:1.3em;">
+    <table class="mtx" style="margin:0; flex:0 0 auto;">
+      <tr><th>anc(A) · HP:0007359</th><th>anc(B) · HP:0002197</th></tr>
+      <tr><td>HP:0007359</td><td>HP:0002197</td></tr>
+      <tr><td class="hl">HP:0001250 ★ MICA</td><td class="hl">HP:0001250 ★ MICA</td></tr>
+      <tr><td class="hl">HP:0012638</td><td class="hl">HP:0012638</td></tr>
+      <tr><td class="hl">HP:0000118</td><td class="hl">HP:0000118</td></tr>
+      <tr><td class="hl">HP:0000001</td><td class="hl">HP:0000001</td></tr>
+    </table>
+    <div class="arrow" style="flex:1; text-align:left; font-size:0.8em;">
+      <code>arg_max(a, b)</code> = take column <code>a</code> from the row where <code>b</code> is largest — the <i>witness</i> to <code>max</code>.<br/>
+      One scan gives both: <code>max(ic.ic)</code> → the top IC (the <b>Resnik score</b>), and
+      <code>arg_max(ic.term, ic.ic)</code> → the <b>term</b> carrying it (the <b>MICA</b>).
+      <br/><span class="muted">Ties → returns one tied term; semsimian keeps the whole tied set, but the Resnik score is identical.</span>
+    </div>
+  </div>
+  <p class="small"><b>inter</b>=4, <b>union</b>=6 → <b>Jaccard</b>=0.67 · <b>Resnik</b>=IC(HP:0001250)=10.23 · <b>Phenodigm</b>=√(10.23·0.67)≈2.61. The self-join on <code>a.o = b.o</code> <i>is</i> the set intersection.</p>
+</section>
+
+<section>
+  <h2>Row 4 · termset best-match-average → GROUP BY + AVG</h2>
+  <div class="cmp">
+    <div class="rust">
+      <b>semsimian (Rust)</b>
+      <p class="small">Nested <code>fold</code>: for each subject term take the <b>max</b> over object terms; average over <code>|S|</code>. Do it both ways; <code>direction</code> picks dir1, dir2, or their mean. Unmatched terms score 0 but stay in the denominator.</p>
+    </div>
+    <div class="sql">
+      <b>ducksim (SQL)</b>
+      <p class="small"><code>GROUP BY</code> subject term → <code>max(score)</code> → <code>avg</code>. The <code>fold</code> is a group-by; the two directions are CTEs joined with <code>FULL JOIN</code>.</p>
+    </div>
+  </div>
+  <div class="cmp" style="margin-top:0.5em; align-items:center; gap:1.3em;">
+    <table class="mtx" style="margin:0; flex:0 0 auto;">
+      <tr><th>Resnik</th><th>o₁</th><th>o₂</th><th>o₃</th><th>dir1 → row max</th></tr>
+      <tr><th>s₁</th><td class="hl">9.1</td><td>4.0</td><td>1.2</td><td><b>9.1</b></td></tr>
+      <tr><th>s₂</th><td>3.3</td><td class="hl">7.0</td><td>0.0</td><td><b>7.0</b></td></tr>
+      <tr><th>dir2 ↓ col max</th><td><b>9.1</b></td><td><b>7.0</b></td><td><b>1.2</b></td><td></td></tr>
+    </table>
+    <div class="arrow" style="flex:1; text-align:left; font-size:0.8em;">
+      The grid is every pairwise score (subject × object). <b>Best-match</b> = the max in a line; <b>average</b> = mean of those maxes.<br/>
+      <b>dir1</b> (s→o): each <i>row</i>'s best → <code>GROUP BY s, max(score)</code>, then mean over <code>|S|</code>.<br/>
+      <b>dir2</b> (o→s): each <i>column</i>'s best → <code>GROUP BY o, max(score)</code>, then mean over <code>|O|</code>.<br/>
+      <b>bidirectional</b> = mean of the two.
+      <span class="muted">A term with no shared ancestor scores 0 (LEFT JOIN) but still counts in the denominator — misses drag the average down.</span>
+    </div>
+  </div>
+  <p class="small"><b>dir1</b> = (9.1+7.0)/2 = 8.05 &nbsp;·&nbsp; <b>dir2</b> = (9.1+7.0+1.2)/3 = 5.77 &nbsp;·&nbsp; <b>bidirectional</b> = (8.05+5.77)/2 = <b>6.91</b></p>
+</section>
+
+<section>
+  <h2>Row 5 · association search → all-by-all + top-N</h2>
+  <div class="cmp">
+    <div class="rust" style="flex:1.05">
+      <b>semsimian (Rust)</b>
+      <p class="small">Three modes, all HashMap loops fanned out with <code>par_iter</code>:</p>
+      <ul class="small">
+        <li><b>Flat</b> — set-Jaccard vs every entity (cheap prefilter)</li>
+        <li><b>Hybrid</b> — Flat → rerank the top fraction by termset BMA <span class="tag">server default</span></li>
+        <li><b>Full</b> — termset BMA over <i>all</i> entities</li>
+      </ul>
+    </div>
+    <div class="flow" style="flex:1.2">
+      <div style="display:flex; flex-direction:column; gap:5px;">
+        <span class="chip">query ancestors (+ IC)</span>
+        <span class="chip">_assoc · entity→phenotype</span>
+        <span class="chip">_clo · phenotype→ancestor</span>
+      </div>
+      <span class="to">▶</span>
+      <span class="box">all-by-all<br/>query × every entity</span>
+      <span class="to">▶</span>
+      <span class="box">GROUP BY entity<br/>best-match-avg</span>
+      <span class="to">▶</span>
+      <span class="box gold">ORDER BY score<br/>LIMIT k</span>
+    </div>
+  </div>
+  <p class="small">semsimian fans out per-entity loops across threads; DuckDB compares <b>every query term against every entity's phenotypes in one set-based pass</b> — an all-by-all match (in SQL, a <i>star-join</i>: the query joined out to <code>_assoc</code> and <code>_clo</code> at once). Full scores all ~11k entities in ~2.6&nbsp;s — so Hybrid's prefilter (and its accuracy trade-off) is usually unnecessary.</p>
+</section>
+
+<section>
+  <h2>Data model: two tables in, four objects built</h2>
+  <pre class="mermaid">
+flowchart LR
+  subgraph KG["monarch-kg.duckdb (read-only attach)"]
+    C["closure<br/>subject_id, predicate_id, object_id"]
+    E["edges<br/>subject, object, category, predicate"]
+    N["nodes<br/>id, name"]
+  end
+  C -->|"filter rdfs:subClassOf"| CLO["_clo (view)<br/>s, o"]
+  CLO -->|"GROUP BY o · -log2(freq/N)"| IC["_ic (table)<br/>term, ic"]
+  E -->|"Gene/Disease has_phenotype"| AS["_assoc (view)<br/>entity, phenotype"]
+  AS -->|"expand + count"| ES["_esize (table)<br/>entity, |closure|"]
+  N --> L["labels()"]
+  classDef src fill:#eaf2f8,stroke:#1a5276;
+  classDef built fill:#e9f7ef,stroke:#1e8449;
+  class C,E,N src; class CLO,IC,AS,ES,L built;
+  </pre>
+  <p class="small"><code>_ic</code> and <code>_esize</code> are materialized once (small); <code>_clo</code>/<code>_assoc</code> stay views over the file.</p>
+</section>
+
+<section>
+  <h2>Information Content = one GROUP BY</h2>
+  <p><b>IC(t) = −log₂( freq[t] / N )</b> &nbsp; freq = #closure triples with <i>t</i> as object; N = #distinct objects.</p>
+  <pre><code class="language-sql" data-trim>
+CREATE TABLE _ic AS
+WITH n AS (SELECT count(DISTINCT o) AS nn FROM _clo)
+SELECT o AS term,
+       -log2(count(*)::DOUBLE / (SELECT nn FROM n)) AS ic
+FROM _clo
+GROUP BY o;
+  </code></pre>
+  <p class="small">The closure is <b>reflexive</b> (a term is its own ancestor), so every term that appears as an object gets an IC. General terms (many descendants) → low IC; specific terms → high IC.</p>
+</section>
+
+<section>
+  <h2>Pairwise similarity = a self-join on shared ancestors</h2>
+  <pre><code class="language-sql" data-trim>
+-- common ancestors of two terms, carrying each ancestor's IC
+SELECT count(*)                AS inter,    -- |shared ancestors|
+       max(ic.ic)             AS resnik,   -- Resnik = max IC over them
+       arg_max(ic.term, ic.ic) AS mica     -- the most-informative one (MICA)
+FROM   _clo a
+JOIN   _clo b  ON a.o = b.o                 -- a's ancestors that are also b's
+JOIN   _ic ic  ON ic.term = a.o
+WHERE  a.s = :term_a AND b.s = :term_b;
+  </code></pre>
+  <ul class="small">
+    <li><b>Jaccard</b> = inter / (|anc(a)| + |anc(b)| − inter)</li>
+    <li><b>Resnik</b> = max IC over shared ancestors</li>
+    <li><b>Phenodigm</b> = √(Resnik · Jaccard)</li>
+  </ul>
+</section>
+
+<section>
+  <h2>Termset score = best-match-average, both directions</h2>
+  <pre class="mermaid">
+flowchart TB
+  Q["subject terms"] --> QA["expand → ancestors (+ IC)"]
+  O["object terms"]  --> OA["expand → ancestors (+ IC)"]
+  QA --> P["pairwise (s × o):<br/>shared-ancestor count, Resnik, Jaccard"]
+  OA --> P
+  P --> D1["dir1 — for each subject term,<br/>best match over objects; avg / |S|"]
+  P --> D2["dir2 — for each object term,<br/>best match over subjects; avg / |O|"]
+  D1 --> B["bidirectional = (dir1 + dir2) / 2"]
+  D2 --> B
+  classDef hi fill:#fef9e7,stroke:#b7950b;
+  class B hi;
+  </pre>
+  <p class="small">Unmatched terms count as 0 (LEFT JOIN), still in the denominator. <code>direction</code> picks dir1, dir2, or the mean.</p>
+</section>
+
+<section>
+  <h2>…all of that is one CTE pipeline</h2>
+  <pre><code class="language-sql" data-trim>
+WITH q_anc  AS (expand query terms → ancestors, with IC),
+     p_anc  AS (expand each entity's phenotypes → ancestors),
+     pair   AS (SELECT e, p, q, max(ic) AS resnik   -- pairwise
+                FROM p_anc JOIN q_anc USING (ancestor) GROUP BY e, p, q),
+     dir1   AS (per entity: sum(best per phenotype) / |phenotypes|),
+     dir2   AS (per entity: sum(best per query term) / |Q|)
+SELECT entity, (dir1 + dir2) / 2.0 AS score      -- or dir1 / dir2 by direction
+FROM dir1 FULL JOIN dir2 USING (entity)
+ORDER BY score DESC LIMIT :k;
+  </code></pre>
+  <p class="small">One vectorized query scores <b>every</b> entity — the fan-out semsimian does with HashMap loops.</p>
+</section>
+
+<section>
+  <h2>Search: three modes, same engine</h2>
+  <pre class="mermaid">
+flowchart LR
+  q["query profile"] --> flat["<b>Flat</b><br/>set-Jaccard vs every entity<br/>(cheap)"]
+  flat --> cand["top candidates<br/>by Jaccard"]
+  cand --> rr["<b>Hybrid</b> rerank<br/>termset best-match-average"]
+  rr --> top["ranked top-N"]
+  q -.-> full["<b>Full</b><br/>termset over ALL entities<br/>(no prefilter — most accurate)"]
+  full --> top
+  classDef m fill:#eaf2f8,stroke:#1a5276;
+  class flat,rr,full m;
+  </pre>
+  <p class="small">Hybrid = semsimian's production mode. On DuckDB, <b>Full</b> is fast enough (~3&nbsp;s) that the prefilter's accuracy trade-off is often unnecessary.</p>
+</section>
+
+<section>
+  <h2>Validated equivalent to semsimian</h2>
+  <table>
+    <tr><th>Check</th><th>What</th><th>Result</th></tr>
+    <tr><td><b>A1</b></td><td>SQL vs semsimian's committed go-nucleus/BFO test values</td><td class="ok">bit-exact (Δ=0)</td></tr>
+    <tr><td><b>A2</b></td><td>vs live semsimian, real disease profiles, same closure</td><td class="ok">66/66, Δ≈3e-15</td></tr>
+    <tr><td><b>Full</b></td><td>vs semsimian Full mode (all entities)</td><td class="ok">identical, Δ≈5e-15</td></tr>
+    <tr><td><b>Hybrid</b></td><td>vs semsimian Hybrid</td><td class="ok">identical top-N</td></tr>
+    <tr><td><b>Direction</b></td><td>subject→object / object→subject / bidirectional</td><td class="ok">scores match*</td></tr>
+  </table>
+  <p class="small">*The only divergence is intra-tie ordering — semsimian breaks ties with a SipHash; we don't reproduce that (contract: ranks up to ties). semsimian isn't bit-deterministic against itself anyway (randomized HashSet iteration).</p>
+</section>
+
+<section>
+  <h2>One subtlety: IC is a global aggregate</h2>
+  <p>Even when two terms' <b>closures are byte-identical</b>, IC differs if the corpus differs — because <b>N</b> (distinct objects) is global:</p>
+  <table>
+    <tr><th>HP term</th><th>freq</th><th>IC (build A)</th><th>IC (build B)</th><th>ΔIC</th></tr>
+    <tr><td>HP:0001250</td><td>347</td><td>10.2348</td><td>10.2276</td><td>+0.00715</td></tr>
+    <tr><td>HP:0001263</td><td>5</td><td>16.3517</td><td>16.3445</td><td>+0.00715</td></tr>
+  </table>
+  <p class="small">A constant shift = log₂(N_A / N_B). Jaccard (set-based) is unaffected; Resnik/Phenodigm carry it. → equivalence tests must use the <b>same closure</b> on both engines.</p>
+</section>
+
+<section>
+  <h2>Architecture: before → after</h2>
+  <pre class="mermaid">
+flowchart LR
+  subgraph Before["Before — Rust server"]
+    direction TB
+    w1["api worker"] -->|HTTP| S["semsim-server<br/>~9.6 GB resident"]
+    w2["api worker"] -->|HTTP| S
+    S --> P[("phenio.db")]
+  end
+  subgraph After["After — in-process DuckDB"]
+    direction TB
+    a1["api worker"] --> d1["ducksim"]
+    a2["api worker"] --> d2["ducksim"]
+    d1 --> F[("monarch-kg.duckdb<br/>read-only · shared page cache")]
+    d2 --> F
+  end
+  Before ==>|migrate| After
+  classDef bad fill:#fdecea,stroke:#c0392b;
+  classDef good fill:#e9f7ef,stroke:#1e8449;
+  class S bad; class d1,d2,F good;
+  </pre>
+  <p class="small">No holder process, no HTTP hop; each worker keeps only a bounded buffer pool. The 9.6&nbsp;GB cliff is gone by construction.</p>
+</section>
+
+<section>
+  <h2>Performance &amp; rollout</h2>
+  <div class="cmp" style="align-items:flex-start; gap:1.6em;">
+    <table class="mtx" style="flex:0 0 auto; font-size:0.78em;">
+      <tr><th></th><th>ducksim (DuckDB)</th><th>semsimian</th></tr>
+      <tr><td>resident memory</td><td class="ok">bounded buffer pool</td><td>~9.6 GB</td></tr>
+      <tr><td>compare (one term-pair)</td><td colspan="2" style="text-align:center" class="muted">millisecond-scale on both — not the bottleneck</td></tr>
+      <tr><td>full search (11k entities)</td><td class="ok">~2.6 s</td><td>~15.9 s</td></tr>
+      <tr><td>hybrid search</td><td class="ok">~0.46 s</td><td>~0.8 s (warm)</td></tr>
+      <tr><td>startup</td><td class="ok">~1.3 s build</td><td>~6 min cache</td></tr>
+    </table>
+    <div style="flex:1;">
+      <p class="small" style="margin:0 0 0.2em"><b>Rollout</b></p>
+      <ul class="small" style="margin-top:0">
+        <li>Validated <b>equivalent</b> to semsimian — compare, Full &amp; Hybrid search, all directions.</li>
+        <li>Behind a hidden <code>?engine=ducksim</code> switch — <b>default stays semsimian</b>, opt in per request.</li>
+        <li>No holder process → the <b>9.6&nbsp;GB memory cliff</b> (and its site-wide 502s) is gone; each worker keeps only a bounded buffer pool.</li>
+        <li>Same data file the rest of the stack already reads (<code>monarch-kg.duckdb</code>, read-only, shared page cache).</li>
+      </ul>
+      <p class="small muted">The wins are <b>memory</b> and <b>search</b> — single-pair <code>compare</code> was never the bottleneck on either engine.</p>
+    </div>
+  </div>
+</section>
+
+</div></div>
+
+<script src="https://cdn.jsdelivr.net/npm/reveal.js@5/dist/reveal.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/reveal.js@5/plugin/highlight/highlight.js"></script>
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({ startOnLoad: false, theme: 'neutral', securityLevel: 'loose',
+                       flowchart: { htmlLabels: true, curve: 'basis' } });
+  // Render each diagram with mermaid.render() rather than run(): render() measures
+  // label text in a body-level sandbox, whereas run() measures inside the still-hidden
+  // reveal slides — which intermittently yields NaN label sizes and a "Syntax error"
+  // diagram. Per-block try/catch so one failure can't blank the others or abort init.
+  if (document.fonts && document.fonts.ready) { try { await document.fonts.ready; } catch (e) {} }
+  const _blocks = document.querySelectorAll('.reveal .mermaid');
+  for (let i = 0; i < _blocks.length; i++) {
+    try {
+      // innerHTML keeps the <br>/<b> tags in node labels (textContent would drop the
+      // line breaks), but it HTML-escapes the diagram's arrows (--> becomes --&gt;), so
+      // unescape those entities back to recover the original mermaid source.
+      const src = _blocks[i].innerHTML
+        .replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&');
+      const { svg, bindFunctions } = await mermaid.render('mmd' + i, src);
+      _blocks[i].innerHTML = svg;
+      if (bindFunctions) bindFunctions(_blocks[i]);
+    } catch (e) {
+      console.warn('mermaid render failed for block', i, e);
+    }
+  }
+  // mermaid.render() can leave a temporary sandbox/error node attached to <body>;
+  // drop any stray top-level svg or temp div so it never flashes on screen.
+  document.querySelectorAll('body > svg, [id^="dmmd"]').forEach(n => n.remove());
+  Reveal.initialize({ hash: true, slideNumber: 'c/t', width: 1180, height: 720,
+                      margin: 0.06, plugins: [ RevealHighlight ] });
+</script>
+</body>
+</html>
